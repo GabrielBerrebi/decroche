@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Tableau de bord – Décroche</title>
+<style>
+  :root { --bg: #08080d; --card: rgba(255,255,255,.07); --line: rgba(255,255,255,.1); --text: #fff; --muted: rgba(255,255,255,.66); --accent: #c7f533; --danger: #ff6161; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.5 -apple-system, system-ui, sans-serif; color: var(--text); background: var(--bg); }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 28px; margin: 0; }
+  h2 { font-size: 15px; font-weight: 600; color: var(--muted); margin: 0 0 6px; }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; }
+  .tabs button { font: inherit; color: var(--muted); background: none; border: 1px solid var(--line); border-radius: 999px; padding: 8px 14px; min-height: 44px; cursor: pointer; }
+  .tabs button[aria-pressed="true"] { color: #000; background: var(--accent); border-color: var(--accent); font-weight: 600; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 20px; padding: 18px; }
+  .big { font-size: 38px; font-weight: 800; line-height: 1.1; font-variant-numeric: tabular-nums; }
+  section { margin-top: 24px; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--line); font-size: 14px; }
+  th { color: var(--muted); font-weight: 600; }
+  td.num, th.num { text-align: right; }
+  .muted { color: var(--muted); font-size: 14px; }
+  .error { color: var(--danger); }
+  input { font: inherit; width: 100%; padding: 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); color: var(--text); }
+  button.primary { font: inherit; font-weight: 600; margin-top: 12px; padding: 12px 18px; min-height: 44px; border: 0; border-radius: 12px; background: var(--accent); color: #000; cursor: pointer; }
+  .scroll { overflow-x: auto; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Décroche</h1>
+    <div class="tabs" role="group" aria-label="Environnement">
+      <button id="tab-production" aria-pressed="true">Réel</button>
+      <button id="tab-sandbox" aria-pressed="false">Tests</button>
+    </div>
+  </header>
+
+  <div id="login" hidden>
+    <div class="card">
+      <h2>Clé d'accès</h2>
+      <label for="key" class="muted">Colle la clé du tableau de bord. Elle reste enregistrée sur cet appareil.</label>
+      <input id="key" type="password" autocomplete="off">
+      <button class="primary" id="save-key">Ouvrir</button>
+    </div>
+  </div>
+
+  <div id="content" hidden>
+    <div class="grid">
+      <div class="card"><h2>Abonnés payants</h2><div class="big" id="subscribers">–</div></div>
+      <div class="card"><h2>Essais en cours</h2><div class="big" id="trials">–</div></div>
+      <div class="card"><h2>Abonnements créés</h2><div class="big" id="ever">–</div></div>
+    </div>
+
+    <section>
+      <h2>Revenus bruts, avant la commission d'Apple</h2>
+      <div class="card scroll">
+        <table>
+          <thead><tr><th>Devise</th><th class="num">Aujourd'hui</th><th class="num">30 jours</th><th class="num">Total</th></tr></thead>
+          <tbody id="revenue"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>Derniers événements</h2>
+      <div class="card scroll">
+        <table>
+          <thead><tr><th>Quand</th><th>Événement</th><th>Formule</th><th>Pays</th><th class="num">Montant</th></tr></thead>
+          <tbody id="recent"></tbody>
+        </table>
+      </div>
+    </section>
+    <p class="muted" id="updated"></p>
+  </div>
+  <p class="error" id="error" role="alert"></p>
+</main>
+<script>
+const API = "https://kkrzphkusxpltbpmhosi.supabase.co/functions/v1/stats";
+const LABELS = {
+  SUBSCRIBED: "Nouvel abonnement", DID_RENEW: "Renouvellement", EXPIRED: "Abonnement terminé",
+  DID_CHANGE_RENEWAL_STATUS: "Renouvellement activé ou coupé", DID_FAIL_TO_RENEW: "Paiement échoué",
+  REFUND: "Remboursement", REVOKE: "Accès retiré", DID_CHANGE_RENEWAL_PREF: "Changement de formule",
+  OFFER_REDEEMED: "Offre utilisée", GRACE_PERIOD_EXPIRED: "Délai de grâce terminé", TEST: "Test d'Apple",
+};
+const PLANS = { "decroche.premium.yearly": "Annuel", "decroche.premium.monthly": "Mensuel" };
+const $ = (id) => document.getElementById(id);
+let environment = "production";
+
+// La clé peut arriver une fois dans l'adresse (#k=...), puis elle est gardée sur l'appareil.
+const fromHash = new URLSearchParams(location.hash.slice(1)).get("k");
+if (fromHash) { localStorage.setItem("decroche.key", fromHash); history.replaceState(null, "", location.pathname); }
+
+const money = (value, currency) => new Intl.NumberFormat("fr-FR", { style: "currency", currency }).format(value);
+const cell = (text, className) => { const td = document.createElement("td"); td.textContent = text; if (className) td.className = className; return td; };
+const emptyRow = (text, span) => { const tr = document.createElement("tr"); const td = cell(text, "muted"); td.colSpan = span; tr.append(td); return tr; };
+
+function label(event) {
+  if (event.notification_type === "SUBSCRIBED" && event.offer_discount_type === "FREE_TRIAL") return "Essai gratuit démarré";
+  return LABELS[event.notification_type] || event.notification_type;
+}
+
+async function load() {
+  const key = localStorage.getItem("decroche.key");
+  $("login").hidden = Boolean(key);
+  if (!key) { $("content").hidden = true; return; }
+  try {
+    const response = await fetch(`${API}?k=${encodeURIComponent(key)}&env=${environment}`);
+    if (response.status === 403) { localStorage.removeItem("decroche.key"); $("error").textContent = "Clé refusée."; return load(); }
+    if (!response.ok) throw new Error();
+    const data = await response.json();
+    $("error").textContent = "";
+    $("content").hidden = false;
+    $("subscribers").textContent = data.subscribers;
+    $("trials").textContent = data.trials;
+    $("ever").textContent = data.everSubscribed;
+
+    const revenue = $("revenue"); revenue.replaceChildren();
+    const currencies = Object.keys(data.revenue).sort();
+    if (!currencies.length) revenue.append(emptyRow("Aucun revenu pour l'instant.", 4));
+    for (const currency of currencies) {
+      const row = document.createElement("tr"); const r = data.revenue[currency];
+      row.append(cell(currency), cell(money(r.today, currency), "num"), cell(money(r.last30, currency), "num"), cell(money(r.total, currency), "num"));
+      revenue.append(row);
+    }
+
+    const recent = $("recent"); recent.replaceChildren();
+    if (!data.recent.length) recent.append(emptyRow("Aucun événement pour l'instant.", 5));
+    for (const event of data.recent) {
+      const row = document.createElement("tr");
+      const when = new Date(event.received_at).toLocaleString("fr-FR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+      const paid = event.price_milli != null && event.currency && event.offer_discount_type !== "FREE_TRIAL"
+        && ["SUBSCRIBED", "DID_RENEW", "REFUND", "OFFER_REDEEMED"].includes(event.notification_type);
+      row.append(cell(when), cell(label(event)), cell(PLANS[event.product_id] || event.product_id || "–"), cell(event.storefront || "–"),
+        cell(paid ? money((event.notification_type === "REFUND" ? -1 : 1) * event.price_milli / 1000, event.currency) : "–", "num"));
+      recent.append(row);
+    }
+    $("updated").textContent = "Mis à jour à " + new Date(data.generated_at).toLocaleTimeString("fr-FR") + ". Actualisation toutes les 30 secondes.";
+  } catch {
+    $("error").textContent = "Impossible de charger les chiffres. Nouvel essai dans 30 secondes.";
+  }
+}
+
+for (const name of ["production", "sandbox"]) {
+  $("tab-" + name).addEventListener("click", () => {
+    environment = name;
+    $("tab-production").setAttribute("aria-pressed", String(name === "production"));
+    $("tab-sandbox").setAttribute("aria-pressed", String(name === "sandbox"));
+    load();
+  });
+}
+$("save-key").addEventListener("click", () => { const value = $("key").value.trim(); if (value) { localStorage.setItem("decroche.key", value); load(); } });
+load();
+setInterval(load, 30000);
+</script>
+</body>
+</html>
